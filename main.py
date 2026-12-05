@@ -31,9 +31,10 @@ For every eligible game we compute a handful of numeric "signals" (see
 window (`window_growth`, `burst`, `trend_slope`), how sticky its
 audience looks (`fav_ratio`, `session`), how fresh the launch is
 (`youth`), whether its most recent day is still rising or already
-fading off its peak (`momentum`, `fade`), and what a compounding
-extrapolation of its recent trend would do to the gap left to 100,000
-over the next 30 days (`compound_proj`).
+fading off its peak (`momentum`, `fade`), and two independent views of
+what the next 30 days could look like against the gap to 100,000: a
+compounding extrapolation of the recent trend (`compound_proj`) and a
+much simpler flat-rate linear one (`runway_ratio`).
 
 Every signal is converted to a percentile within *this snapshot's*
 eligible pool (so the scale of one snapshot never leaks into another),
@@ -72,26 +73,29 @@ MAX_SHORTLIST_LEN = 10
 # Each signal's weight in the final composite score. The score is a
 # weighted average of per-signal percentiles (each in [0, 1]), so only
 # the *relative* size of these weights matters. Calibrated against the
-# 12 public practice snapshots in examples/reference/.
+# 12 public practice snapshots in examples/reference/ via a local hill
+# climb search that re-implements this contest's own scoring formula
+# (rank-DCG score against each snapshot's known breakouts).
 SIGNAL_WEIGHTS = {
-    "fade": 2.163,          # most recent day vs. the window's peak day
-    "fav_ratio": 1.576,     # favorites / visits: a stickiness signal
-    "compound_proj": 0.661, # compounding-growth 30-day projection vs. the gap
-    "youth": 0.630,         # 1 / (days_since_release + 1)
+    "fade": 2.127,          # most recent day vs. the window's peak day
+    "fav_ratio": 1.525,     # favorites / visits: a stickiness signal
+    "compound_proj": 0.615, # compounding-growth 30-day projection vs. the gap
+    "youth": 0.628,         # 1 / (days_since_release + 1)
     "session": 0.371,       # avg_session_min
-    "momentum": 0.213,      # last day vs. the 14-day mean
-    "window_growth": 0.193, # second half of the window vs. the first half
-    "burst": 0.108,         # last 3 days vs. the previous 3 days
-    "trend_slope": 0.057,   # linear slope across the window, relative to the mean
+    "window_growth": 0.187, # second half of the window vs. the first half
+    "trend_slope": 0.115,   # linear slope across the window, relative to the mean
+    "momentum": 0.111,      # last day vs. the 14-day mean
+    "burst": 0.107,         # last 3 days vs. the previous 3 days
+    "runway_ratio": 0.024,  # naive linear 30-day projection vs. the 100k gap
 }
 
 # Platform-wide mood gates. `platform_trend` is the whole snapshot's
 # (every game, eligible or not) second-half-vs-first-half relative
 # change in daily visits. Below GATE_DEAD, practice weeks never had a
 # single breakout, so we answer with an empty list outright.
-GATE_DEAD = 0.087
-GATE_QUIET = 0.267
-GATE_NORMAL = 0.574
+GATE_DEAD = 0.085
+GATE_QUIET = 0.245
+GATE_NORMAL = 0.432
 
 # Shortlist length once the platform gate says "something is probably
 # brewing", scaled by how strongly the platform is trending.
@@ -207,6 +211,14 @@ def compute_signals(game):
 
     compound_proj = math.log(compounding_projection_ratio(visits, daily_visits) + 0.01)
 
+    # A much simpler, purely linear anchor: "if the last day's pace held
+    # for 30 more days, how much of the gap to 100k would it cover?"
+    # Unlike `compound_proj` this takes no view on acceleration at all,
+    # so it adds a small amount of independent signal rather than
+    # doubling up on the same trend estimate.
+    gap = max(BREAKOUT_TARGET_VISITS - visits, 1)
+    runway_ratio = (last_day * FORECAST_WINDOW_DAYS) / gap
+
     return {
         "window_growth": window_growth,
         "burst": burst,
@@ -217,6 +229,7 @@ def compute_signals(game):
         "momentum": momentum,
         "fade": fade,
         "compound_proj": compound_proj,
+        "runway_ratio": runway_ratio,
     }
 
 
