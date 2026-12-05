@@ -1,24 +1,53 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: Rank the Next Roblox Breakout.
+"""Undervisited Radar - rank the Roblox games most likely to break out.
 
-Reads one JSON snapshot of Roblox game records and writes a ranked shortlist
-of at most 10 "eligible" game ids (visits < 25,000) that look most likely to
-reach 100,000 total visits within 30 days of the snapshot.
+Contest contract (make.fun program/v1 harness, "undervisited radar"):
+  * The grader drops exactly one snapshot file, "<case-id>.in", into a
+    read-only /input directory and expects the answer written to
+    "/output/<case-id>.out". It launches us as `python3 main.py` with
+    stdin closed and does not look at stdout, so the real run path is
+    file-in / file-out, never argv.
+  * A snapshot is one JSON object: {"snapshot_date": ..., "games": [...]}.
+    Each game carries id/name/creator/visits/favorites/avg_session_min/
+    days_since_release/daily_visits (14 numbers, oldest first).
+  * A game is "eligible" once its total visits are under 25,000. We must
+    answer with at most 10 eligible ids, ranked most-confident-first, that
+    we expect to cross 100,000 total visits within 30 days of the
+    snapshot. An empty list is a legal (and sometimes the best) answer.
+  * For local poking around only, we also accept an input path as argv[1]
+    and an output path as argv[2], and fall back to stdin/stdout when
+    neither /input nor an argv path exists.
 
-I/O contract (make.fun program/v1 harness):
-  - The grader runs this script once per test case with argv = ["python3",
-    "main.py"], cwd "/bot", stdin /dev/null. It mounts a fresh read-only
-    directory at /input holding exactly one "<id>.in" file for the case, and
-    expects the answer written to "/output/<id>.out". There is no CLI
-    argument carrying the path.
-  - For local testing convenience only (never used by the real grader) this
-    script also accepts an explicit input path as argv[1] and an explicit
-    output path as argv[2], and falls back to stdin / stdout when neither
-    /input nor an argv path is available.
+The ranking itself is a small, fully deterministic, stdlib-only heuristic
+(no RNG, no I/O beyond the snapshot, no third-party packages): every
+input produces exactly the same bytes every time it is run, which is a
+hard requirement of the grader (it executes each entry twice and diffs
+the two outputs).
 
-Everything below is a deterministic, stdlib-only heuristic: no randomness,
-no network, no third-party packages. Running it twice on the same input
-byte-for-byte reproduces the same output.
+Model sketch
+------------
+For every eligible game we compute a handful of numeric "signals" (see
+`compute_signals`): how its daily visits trended across the two-week
+window (`window_growth`, `burst`, `trend_slope`), how sticky its
+audience looks (`fav_ratio`, `session`), how fresh the launch is
+(`youth`), whether its most recent day is still rising or already
+fading off its peak (`momentum`, `fade`), and what a compounding
+extrapolation of its recent trend would do to the gap left to 100,000
+over the next 30 days (`compound_proj`).
+
+Every signal is converted to a percentile within *this snapshot's*
+eligible pool (so the scale of one snapshot never leaks into another),
+then combined into one score per game via a fixed weighted average.
+Games are sorted by that score, highest first, ties broken by id so the
+order never depends on dict/set iteration order.
+
+How many of those top games we actually hand back depends on a second,
+independent signal: the *whole platform's* recent trend (every game,
+eligible or not). Practice data shows that weeks where nothing broke out
+sit distinctly below a certain platform-trend threshold; once a week is
+above it we size the shortlist to roughly match how many breakouts that
+kind of week tends to have, because the scoring formula punishes padding
+a short list of true breakouts with extra wrong guesses.
 """
 
 import json
@@ -26,168 +55,204 @@ import math
 import os
 import sys
 
-# --------------------------------------------------------------------------
-# Tunable model parameters, calibrated against the 12 public practice
-# snapshots in examples/reference/ (three quiet, three normal, three viral,
-# three "nothing broke out" weeks).
-# --------------------------------------------------------------------------
+# --------------------------------------------------------------------
+# Constants from the brief / contest rules.
+# --------------------------------------------------------------------
+ELIGIBLE_VISITS_CEILING = 25_000
+BREAKOUT_TARGET_VISITS = 100_000
+FORECAST_WINDOW_DAYS = 30
+MAX_SHORTLIST_LEN = 10
 
-# Weights for the per-game composite score (see `raw_features`). Every
-# weight is applied to that feature's percentile rank *within this
-# snapshot's eligible games*, so the composite score is always a weighted
-# average of values in [0, 1].
-FEATURE_WEIGHTS = {
-    "fade": 2.163,        # last day's visits vs. the window's peak day: still rising, not faded
-    "fav_ratio": 1.576,   # favorites / visits: a stickiness / quality signal
-    "proj_log": 0.661,    # log of a 30-day exponential growth projection vs. the 100k gap
-    "youth": 0.630,       # 1 / (days_since_release + 1): younger launches score higher
-    "session": 0.371,     # avg_session_min: longer sessions hint at staying power
-    "momentum": 0.213,    # last day's visits vs. the 14-day mean
-    "growth_log": 0.193,  # log ratio of the second half vs. the first half of the window
-    "accel_log": 0.108,   # log ratio of the last 3 days vs. the previous 3 days
-    "rel_slope": 0.057,   # linear trend slope over the window, relative to mean daily visits
+# --------------------------------------------------------------------
+# Tunable model knobs, fit against the 12 public practice snapshots
+# (three quiet, three normal, three viral weeks, and three weeks where
+# nothing broke out) shipped in examples/reference/.
+# --------------------------------------------------------------------
+
+# Each signal's weight in the final composite score. The score is a
+# weighted average of per-signal percentiles (each in [0, 1]), so only
+# the *relative* size of these weights matters. Calibrated against the
+# 12 public practice snapshots in examples/reference/.
+SIGNAL_WEIGHTS = {
+    "fade": 2.163,          # most recent day vs. the window's peak day
+    "fav_ratio": 1.576,     # favorites / visits: a stickiness signal
+    "compound_proj": 0.661, # compounding-growth 30-day projection vs. the gap
+    "youth": 0.630,         # 1 / (days_since_release + 1)
+    "session": 0.371,       # avg_session_min
+    "momentum": 0.213,      # last day vs. the 14-day mean
+    "window_growth": 0.193, # second half of the window vs. the first half
+    "burst": 0.108,         # last 3 days vs. the previous 3 days
+    "trend_slope": 0.057,   # linear slope across the window, relative to the mean
 }
 
-# Whole-platform mood gate: the average daily visits across *every* game in
-# the snapshot (eligible or not), second half of the window vs. the first
-# half. Practice data shows "nothing broke out" weeks sit distinctly below
-# ~0.08 while every week that had breakouts sits above it.
-GATE_NOTHING = 0.087
-# Softer breakpoints used only to size the shortlist (how many picks to
-# surface), not to decide whether to pick at all.
+# Platform-wide mood gates. `platform_trend` is the whole snapshot's
+# (every game, eligible or not) second-half-vs-first-half relative
+# change in daily visits. Below GATE_DEAD, practice weeks never had a
+# single breakout, so we answer with an empty list outright.
+GATE_DEAD = 0.087
 GATE_QUIET = 0.267
 GATE_NORMAL = 0.574
 
-# How many picks to output once the nothing-gate says "something is
-# happening", scaled by how strongly the platform is trending up.
-L_QUIET = 5
-L_NORMAL = 8
-L_VIRAL = 10
-
-MAX_PICKS = 10
-ELIGIBLE_VISITS_CEILING = 25000
-BREAKOUT_TARGET_VISITS = 100000
-FORECAST_DAYS = 30
+# Shortlist length once the platform gate says "something is probably
+# brewing", scaled by how strongly the platform is trending.
+SHORTLIST_QUIET = 5
+SHORTLIST_NORMAL = 8
+SHORTLIST_VIRAL = 10
 
 
-# --------------------------------------------------------------------------
-# Feature engineering
-# --------------------------------------------------------------------------
+# --------------------------------------------------------------------
+# Small numeric helpers
+# --------------------------------------------------------------------
 
-def _mean(xs):
-    return sum(xs) / len(xs) if xs else 0.0
+def average(values):
+    return sum(values) / len(values) if values else 0.0
 
 
-def _lin_slope(dv):
-    """Least-squares slope of dv against its day index (0-based)."""
-    n = len(dv)
+def clamp(value, low, high):
+    return max(low, min(value, high))
+
+
+def least_squares_slope(series):
+    """Slope of `series` against its 0-based day index."""
+    n = len(series)
     if n < 2:
         return 0.0
-    xs = list(range(n))
-    mx = _mean(xs)
-    my = _mean(dv)
-    num = sum((xs[i] - mx) * (dv[i] - my) for i in range(n))
-    den = sum((xs[i] - mx) ** 2 for i in range(n))
-    return num / den if den else 0.0
+    xs = range(n)
+    mean_x = average(list(xs))
+    mean_y = average(series)
+    numerator = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, series))
+    denominator = sum((x - mean_x) ** 2 for x in xs)
+    return numerator / denominator if denominator else 0.0
 
 
-def _recent_windows(dv):
-    """(last-3-day mean, previous-3-day mean), tolerant of short histories."""
-    n = len(dv)
-    last3 = dv[-3:]
-    prev3 = dv[-6:-3] if n >= 6 else dv[:max(0, n - 3)]
-    return _mean(last3), _mean(prev3)
+def window_means(daily_visits, span=3):
+    """(mean of the last `span` days, mean of the `span` days before that).
 
-
-def _projected_ratio(visits, dv):
-    """Project ~FORECAST_DAYS of future visits from the recent trend and
-    compare it against the gap remaining to BREAKOUT_TARGET_VISITS.
-
-    Uses the ratio of the last-3-day average to the previous-3-day average
-    as a per-day compounding growth rate (clamped to a sane range), then
-    sums a geometric series forward. A ratio near/under 1 (flat or
-    declining games) only accumulates ~last_day * FORECAST_DAYS, a strongly
-    accelerating game projects much more.
+    Tolerant of short histories: if there is no earlier window at all we
+    fall back to whatever precedes the last `span` days.
     """
-    l3m, p3m = _recent_windows(dv)
-    last_day = dv[-1] if dv else 0
-    if p3m <= 0.5:
-        r = 0.15 if l3m > 0 else 0.0
+    n = len(daily_visits)
+    recent = daily_visits[-span:]
+    if n >= 2 * span:
+        prior = daily_visits[-2 * span:-span]
     else:
-        ratio = l3m / p3m
-        ratio = max(0.2, min(ratio, 4.0))
-        r = ratio ** (1.0 / 3.0) - 1.0
-    r = max(-0.25, min(r, 0.60))
-    base = max(last_day, l3m)
-    if abs(r) < 1e-9:
-        proj = base * FORECAST_DAYS
+        prior = daily_visits[:max(0, n - span)]
+    return average(recent), average(prior)
+
+
+# --------------------------------------------------------------------
+# Per-game signals
+# --------------------------------------------------------------------
+
+def estimate_daily_growth_rate(daily_visits):
+    """A clamped, per-day compounding growth rate inferred from the trend
+    of the last two 3-day windows, used to extrapolate 30 days forward.
+
+    When there is not enough history to compare two windows (a very
+    recent launch) we fall back to a mild flat assumption rather than
+    inventing a trend out of nothing.
+    """
+    recent3, prior3 = window_means(daily_visits, span=3)
+    if prior3 <= 0.5:
+        return 0.15 if recent3 > 0 else 0.0
+    ratio = clamp(recent3 / prior3, 0.2, 4.0)
+    rate = ratio ** (1.0 / 3.0) - 1.0
+    return clamp(rate, -0.25, 0.60)
+
+
+def compounding_projection_ratio(visits, daily_visits):
+    """Project ~30 days of future visits by compounding the last known
+    trend, then compare that projection to the gap remaining to 100k.
+
+    A flat/declining game only accumulates roughly `last_day * 30`; a
+    strongly accelerating one projects a much larger geometric sum.
+    """
+    rate = estimate_daily_growth_rate(daily_visits)
+    recent3, _ = window_means(daily_visits, span=3)
+    last_day = daily_visits[-1] if daily_visits else 0
+    base = max(last_day, recent3)
+    if abs(rate) < 1e-9:
+        projected = base * FORECAST_WINDOW_DAYS
     else:
-        proj = base * ((1 + r) * (((1 + r) ** FORECAST_DAYS - 1) / r))
+        growth_factor = (1 + rate) * (((1 + rate) ** FORECAST_WINDOW_DAYS - 1) / rate)
+        projected = base * growth_factor
     gap = max(BREAKOUT_TARGET_VISITS - visits, 1)
-    return proj / gap
+    return projected / gap
 
 
-def raw_features(game):
-    dv = game["daily_visits"]
-    n = len(dv)
+def compute_signals(game):
+    daily_visits = game["daily_visits"]
+    n = len(daily_visits)
     half = n // 2
-    first_mean = _mean(dv[:half]) if half else 0.0
-    second_mean = _mean(dv[half:]) if n - half else 0.0
-    growth_log = math.log((second_mean + 1.0) / (first_mean + 1.0))
+    first_half_mean = average(daily_visits[:half]) if half else 0.0
+    second_half_mean = average(daily_visits[half:]) if n - half else 0.0
+    window_growth = math.log((second_half_mean + 1.0) / (first_half_mean + 1.0))
 
-    l3m, p3m = _recent_windows(dv)
-    accel_log = math.log((l3m + 1.0) / (p3m + 1.0))
+    recent3, prior3 = window_means(daily_visits, span=3)
+    burst = math.log((recent3 + 1.0) / (prior3 + 1.0))
 
-    slope = _lin_slope(dv)
-    rel_slope = slope / (_mean(dv) + 1.0)
+    slope = least_squares_slope(daily_visits)
+    trend_slope = slope / (average(daily_visits) + 1.0)
 
     visits = game["visits"]
-    fav_ratio = game["favorites"] / (visits + 1.0)
+    favorites = game["favorites"]
+    fav_ratio = favorites / (visits + 1.0)
     session = game["avg_session_min"]
     youth = 1.0 / (game["days_since_release"] + 1.0)
-    momentum = (dv[-1] if dv else 0) / (_mean(dv) + 1.0)
-    proj_log = math.log(_projected_ratio(visits, dv) + 0.01)
-    peak = max(dv) if dv else 0
-    fade = (dv[-1] if dv else 0) / (peak + 1.0)
+
+    last_day = daily_visits[-1] if daily_visits else 0
+    momentum = last_day / (average(daily_visits) + 1.0)
+    peak_day = max(daily_visits) if daily_visits else 0
+    fade = last_day / (peak_day + 1.0)
+
+    compound_proj = math.log(compounding_projection_ratio(visits, daily_visits) + 0.01)
 
     return {
-        "growth_log": growth_log,
-        "accel_log": accel_log,
-        "rel_slope": rel_slope,
+        "window_growth": window_growth,
+        "burst": burst,
+        "trend_slope": trend_slope,
         "fav_ratio": fav_ratio,
         "session": session,
         "youth": youth,
         "momentum": momentum,
-        "proj_log": proj_log,
         "fade": fade,
+        "compound_proj": compound_proj,
     }
 
 
+# --------------------------------------------------------------------
+# Turning raw signals into a ranking
+# --------------------------------------------------------------------
+
 def percentile_ranks(values):
-    """Average-rank percentile in [0, 1] for each value, tie-aware, stable."""
+    """Average-rank percentile in [0, 1] for each value; ties share the
+    average rank of their tied block, so the result never depends on
+    sort stability quirks."""
     n = len(values)
     if n == 0:
         return []
     if n == 1:
         return [0.0]
     order = sorted(range(n), key=lambda i: values[i])
-    pct = [0.0] * n
+    ranks = [0.0] * n
     i = 0
     while i < n:
         j = i
         while j + 1 < n and values[order[j + 1]] == values[order[i]]:
             j += 1
         avg_rank = (i + j) / 2.0
-        p = avg_rank / (n - 1)
+        percentile = avg_rank / (n - 1)
         for k in range(i, j + 1):
-            pct[order[k]] = p
+            ranks[order[k]] = percentile
         i = j + 1
-    return pct
+    return ranks
 
 
-def platform_growth(games):
-    """Second-half vs. first-half relative change of total daily visits,
-    across every game in the snapshot (the whole-platform mood signal)."""
+def platform_trend(games):
+    """Second-half-vs-first-half relative change in total daily visits,
+    summed across every game in the snapshot (eligible or not) - the
+    whole-platform mood signal used to decide whether to answer at all
+    and, if so, how many picks to risk."""
     if not games:
         return 0.0
     n_days = len(games[0].get("daily_visits") or [])
@@ -199,123 +264,124 @@ def platform_growth(games):
         for i in range(min(n_days, len(dv))):
             totals[i] += dv[i]
     half = n_days // 2
-    first = totals[:half]
-    second = totals[half:]
-    pf = _mean(first)
-    ps = _mean(second)
-    return (ps - pf) / (pf + 1.0)
+    first_mean = average(totals[:half])
+    second_mean = average(totals[half:])
+    return (second_mean - first_mean) / (first_mean + 1.0)
 
-
-# --------------------------------------------------------------------------
-# Ranking
-# --------------------------------------------------------------------------
 
 def rank_eligible_games(snapshot):
+    """Returns (ranked [(id, score), ...] best first, platform_trend)."""
     games = snapshot.get("games") or []
-    eligible = [g for g in games if g.get("visits", 0) < ELIGIBLE_VISITS_CEILING]
-    if not eligible:
+    eligible_games = [g for g in games if g.get("visits", 0) < ELIGIBLE_VISITS_CEILING]
+    if not eligible_games:
         return [], 0.0
 
-    feats = {g["id"]: raw_features(g) for g in eligible}
-    ids = [g["id"] for g in eligible]
+    signals_by_id = {g["id"]: compute_signals(g) for g in eligible_games}
+    eligible_ids = [g["id"] for g in eligible_games]
 
-    pct_by_feature = {}
-    for key in FEATURE_WEIGHTS:
-        values = [feats[i][key] for i in ids]
-        pct_by_feature[key] = dict(zip(ids, percentile_ranks(values)))
+    percentile_by_signal = {}
+    for signal_name in SIGNAL_WEIGHTS:
+        values = [signals_by_id[gid][signal_name] for gid in eligible_ids]
+        ranks = percentile_ranks(values)
+        percentile_by_signal[signal_name] = dict(zip(eligible_ids, ranks))
 
-    wsum = sum(FEATURE_WEIGHTS.values()) or 1.0
-    scored = []
-    for gid in ids:
-        score = sum(FEATURE_WEIGHTS[k] * pct_by_feature[k][gid] for k in FEATURE_WEIGHTS) / wsum
-        scored.append((gid, score))
+    weight_total = sum(SIGNAL_WEIGHTS.values()) or 1.0
+    composite_scores = []
+    for gid in eligible_ids:
+        score = sum(
+            SIGNAL_WEIGHTS[name] * percentile_by_signal[name][gid]
+            for name in SIGNAL_WEIGHTS
+        ) / weight_total
+        composite_scores.append((gid, score))
 
-    # Highest score first; break ties on the id string so the order is
-    # fully deterministic regardless of dict/set iteration quirks.
-    scored.sort(key=lambda kv: (-kv[1], kv[0]))
+    # Best score first; tie-break on id so the order is fully
+    # deterministic no matter how dicts/sets happened to iterate.
+    composite_scores.sort(key=lambda pair: (-pair[1], pair[0]))
 
-    pg = platform_growth(games)
-    return scored, pg
+    return composite_scores, platform_trend(games)
 
 
-def pick_shortlist(snapshot):
-    scored, pg = rank_eligible_games(snapshot)
-    if not scored:
+def choose_shortlist_length(trend):
+    if trend < GATE_DEAD:
+        return 0
+    if trend < GATE_QUIET:
+        return SHORTLIST_QUIET
+    if trend < GATE_NORMAL:
+        return SHORTLIST_NORMAL
+    return SHORTLIST_VIRAL
+
+
+def build_shortlist(snapshot):
+    ranked, trend = rank_eligible_games(snapshot)
+    if not ranked:
         return []
-    if pg < GATE_NOTHING:
-        return []
-    if pg < GATE_QUIET:
-        limit = L_QUIET
-    elif pg < GATE_NORMAL:
-        limit = L_NORMAL
-    else:
-        limit = L_VIRAL
-    limit = min(limit, MAX_PICKS, len(scored))
-    return [gid for gid, _ in scored[:limit]]
+    limit = choose_shortlist_length(trend)
+    limit = min(limit, MAX_SHORTLIST_LEN, len(ranked))
+    return [gid for gid, _score in ranked[:limit]]
 
 
-# --------------------------------------------------------------------------
-# I/O wiring
-# --------------------------------------------------------------------------
+# --------------------------------------------------------------------
+# I/O wiring: read the snapshot, write the answer
+# --------------------------------------------------------------------
 
-def find_input_path():
+def locate_input_path():
     """Where to read the snapshot from.
 
-    The real grader never passes a CLI argument: it mounts exactly one
-    "<id>.in" file under /input. argv[1] is accepted only as a local-testing
-    convenience (e.g. running `python3 main.py path/to/case.in` by hand).
+    The real grader never passes a CLI argument - it mounts exactly one
+    "<id>.in" file under /input. argv[1] is accepted only to make manual
+    testing convenient (e.g. `python3 main.py path/to/case.in`).
     """
     if len(sys.argv) > 1 and sys.argv[1] != "-":
         return sys.argv[1]
-    in_dir = "/input"
+    input_dir = "/input"
     try:
-        if os.path.isdir(in_dir):
-            candidates = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
+        if os.path.isdir(input_dir):
+            candidates = sorted(name for name in os.listdir(input_dir) if name.endswith(".in"))
             if candidates:
-                return os.path.join(in_dir, candidates[0])
+                return os.path.join(input_dir, candidates[0])
     except OSError:
         pass
     return None
 
 
-def case_id_of(path):
+def case_id_from_path(path):
     if not path:
         return None
-    base = os.path.basename(path)
-    if base.endswith(".in"):
-        base = base[:-3]
-    return base or None
+    base_name = os.path.basename(path)
+    if base_name.endswith(".in"):
+        base_name = base_name[:-3]
+    return base_name or None
 
 
-def find_output_path(case_id):
+def locate_output_path(case_id):
     if len(sys.argv) > 2 and sys.argv[2] != "-":
         return sys.argv[2]
     if case_id is None:
         return None
-    out_dir = "/output"
+    output_dir = "/output"
     try:
-        os.makedirs(out_dir, exist_ok=True)
-        return os.path.join(out_dir, f"{case_id}.out")
+        os.makedirs(output_dir, exist_ok=True)
+        return os.path.join(output_dir, f"{case_id}.out")
     except OSError:
         return None
 
 
 def read_snapshot_text():
-    path = find_input_path()
+    path = locate_input_path()
     if path is not None:
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
+        with open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
     else:
         text = sys.stdin.read()
-    return text, case_id_of(path)
+    return text, case_id_from_path(path)
 
 
-def write_answer(picks, case_id):
+def write_shortlist(picks, case_id):
     payload = json.dumps({"ranked": picks}, separators=(",", ":")) + "\n"
-    out_path = find_output_path(case_id)
-    if out_path is not None:
-        with open(out_path, "w", encoding="utf-8") as f:
-            f.write(payload)
+    output_path = locate_output_path(case_id)
+    if output_path is not None:
+        with open(output_path, "w", encoding="utf-8") as handle:
+            handle.write(payload)
     else:
         sys.stdout.write(payload)
 
@@ -325,11 +391,12 @@ def main():
     text = text.lstrip("\ufeff")
     try:
         snapshot = json.loads(text)
-        picks = pick_shortlist(snapshot)
+        picks = build_shortlist(snapshot)
     except Exception:
-        # Never crash the case: an empty list is a valid, safe fallback.
+        # Never crash the case: an empty shortlist is always a legal,
+        # safe fallback answer.
         picks = []
-    write_answer(picks, case_id)
+    write_shortlist(picks, case_id)
 
 
 if __name__ == "__main__":
