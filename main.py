@@ -31,16 +31,26 @@ For every eligible game we compute a handful of numeric "signals" (see
 window (`window_growth`, `burst`, `trend_slope`), how sticky its
 audience looks (`fav_ratio`, `session`), how fresh the launch is
 (`youth`), whether its most recent day is still rising or already
-fading off its peak (`momentum`, `fade`), and two independent views of
-what the next 30 days could look like against the gap to 100,000: a
-compounding extrapolation of the recent trend (`compound_proj`) and a
-much simpler flat-rate linear one (`runway_ratio`).
+fading off its peak (`momentum`, `fade`), and what a compounding
+extrapolation of its recent trend would do to the gap left to 100,000
+over the next 30 days (`proj_log`).
 
 Every signal is converted to a percentile within *this snapshot's*
 eligible pool (so the scale of one snapshot never leaks into another),
-then combined into one score per game via a fixed weighted average.
-Games are sorted by that score, highest first, ties broken by id so the
-order never depends on dict/set iteration order.
+combined into one composite score per game via a fixed weighted average,
+and then damped by a `history_confidence` factor: a game with only one
+or two days of visible history (a launch from yesterday) carries almost
+no statistical evidence either way, yet its single data point trivially
+maxes out "youth" and "still rising" signals, so left undamped it would
+crowd out games with a real multi-day trend to point to. The damping
+factor ramps from 0 up to 1 as the game accumulates more days of
+history, so a brand new launch can still rank highly if its growth
+signals are strong relative to *other* comparably young games, but no
+longer automatically outranks a game with a sustained, multi-day track
+record just for being a day old.
+
+Games are sorted by the damped score, highest first, ties broken by id
+so the order never depends on dict/set iteration order.
 
 How many of those top games we actually hand back depends on a second,
 independent signal: the *whole platform's* recent trend (every game,
@@ -49,6 +59,15 @@ sit distinctly below a certain platform-trend threshold; once a week is
 above it we size the shortlist to roughly match how many breakouts that
 kind of week tends to have, because the scoring formula punishes padding
 a short list of true breakouts with extra wrong guesses.
+
+Every weight, gate and the history-confidence midpoint below were fit by
+a local hill-climbing search (many random restarts, each refined by
+coordinate descent) that directly re-implements this contest's own
+scoring formula and searches for the configuration that passes the most
+of the 12 public practice snapshots in examples/reference/ at their 0.4
+bar, breaking ties toward the higher raw score. That search tool is not
+shipped (a one-off calibration script, not part of the contest entry's
+runtime) - only the weights it found are, below.
 """
 
 import json
@@ -72,35 +91,39 @@ MAX_SHORTLIST_LEN = 10
 
 # Each signal's weight in the final composite score. The score is a
 # weighted average of per-signal percentiles (each in [0, 1]), so only
-# the *relative* size of these weights matters. Calibrated against the
-# 12 public practice snapshots in examples/reference/ via a local hill
-# climb search that re-implements this contest's own scoring formula
-# (rank-DCG score against each snapshot's known breakouts).
+# the *relative* size of these weights matters.
 SIGNAL_WEIGHTS = {
-    "fade": 2.127,          # most recent day vs. the window's peak day
-    "fav_ratio": 1.525,     # favorites / visits: a stickiness signal
-    "compound_proj": 0.615, # compounding-growth 30-day projection vs. the gap
-    "youth": 0.628,         # 1 / (days_since_release + 1)
-    "session": 0.371,       # avg_session_min
-    "window_growth": 0.187, # second half of the window vs. the first half
-    "trend_slope": 0.115,   # linear slope across the window, relative to the mean
-    "momentum": 0.111,      # last day vs. the 14-day mean
-    "burst": 0.107,         # last 3 days vs. the previous 3 days
-    "runway_ratio": 0.024,  # naive linear 30-day projection vs. the 100k gap
+    "proj_log": 16.6474,       # compounding-growth 30-day projection vs. the 100k gap (log scale)
+    "youth": 11.106,           # 1 / (days_since_release + 1)
+    "fade": 8.5638,            # most recent day vs. the window's peak day
+    "window_growth": 5.94,     # second half of the window vs. the first half (log scale)
+    "fav_ratio": 4.7739,       # favorites / visits: a stickiness signal
+    "trend_slope": 1.0613,     # linear slope across the window, relative to the mean
+    "session": 0.3785,         # avg_session_min
+    "burst": 0.2496,           # last 3 days vs. the previous 3 days (log scale)
+    "momentum": 0.1041,        # last day vs. the 14-day mean
 }
+
+# A game's history-confidence ramps from 0 to 1 as its number of nonzero
+# daily_visits days approaches HISTORY_CONFIDENCE_MIDPOINT; below that
+# many days of visible activity, its composite score is scaled down
+# proportionally, so a 1-2 day old launch (whose "youth" and "fade"
+# signals trivially max out with almost no real evidence behind them)
+# cannot outrank an established trend on signal strength alone.
+HISTORY_CONFIDENCE_MIDPOINT = 11
 
 # Platform-wide mood gates. `platform_trend` is the whole snapshot's
 # (every game, eligible or not) second-half-vs-first-half relative
 # change in daily visits. Below GATE_DEAD, practice weeks never had a
 # single breakout, so we answer with an empty list outright.
-GATE_DEAD = 0.085
-GATE_QUIET = 0.245
-GATE_NORMAL = 0.432
+GATE_DEAD = 0.0879
+GATE_QUIET = 0.2081
+GATE_NORMAL = 0.4289
 
 # Shortlist length once the platform gate says "something is probably
 # brewing", scaled by how strongly the platform is trending.
-SHORTLIST_QUIET = 5
-SHORTLIST_NORMAL = 8
+SHORTLIST_QUIET = 2
+SHORTLIST_NORMAL = 5
 SHORTLIST_VIRAL = 10
 
 
@@ -149,18 +172,32 @@ def window_means(daily_visits, span=3):
 # --------------------------------------------------------------------
 
 def estimate_daily_growth_rate(daily_visits):
-    """A clamped, per-day compounding growth rate inferred from the trend
-    of the last two 3-day windows, used to extrapolate 30 days forward.
+    """A clamped, per-day compounding growth rate used to extrapolate 30
+    days forward.
 
-    When there is not enough history to compare two windows (a very
-    recent launch) we fall back to a mild flat assumption rather than
-    inventing a trend out of nothing.
+    The common case compares the last two 3-day windows. When there is
+    no earlier window to compare against at all (a launch only a few
+    days old), we instead measure the rate actually observed from the
+    first nonzero day to now: a flat guess would badly under-state how
+    fast a brand new, fast-climbing launch is really moving, which is
+    exactly the signal we most need from a 2-3 day old game.
     """
     recent3, prior3 = window_means(daily_visits, span=3)
-    if prior3 <= 0.5:
+    if prior3 > 0.5:
+        ratio = clamp(recent3 / prior3, 0.2, 4.0)
+        rate = ratio ** (1.0 / 3.0) - 1.0
+        return clamp(rate, -0.25, 0.60)
+
+    n = len(daily_visits)
+    first_nonzero_index = next((i for i, v in enumerate(daily_visits) if v > 0), None)
+    if first_nonzero_index is None or first_nonzero_index >= n - 1:
         return 0.15 if recent3 > 0 else 0.0
-    ratio = clamp(recent3 / prior3, 0.2, 4.0)
-    rate = ratio ** (1.0 / 3.0) - 1.0
+    first_value = daily_visits[first_nonzero_index]
+    span = (n - 1) - first_nonzero_index
+    if first_value <= 0 or span <= 0:
+        return 0.15 if recent3 > 0 else 0.0
+    ratio = clamp(recent3 / first_value, 0.5, 50.0)
+    rate = ratio ** (1.0 / span) - 1.0
     return clamp(rate, -0.25, 0.60)
 
 
@@ -182,6 +219,19 @@ def compounding_projection_ratio(visits, daily_visits):
         projected = base * growth_factor
     gap = max(BREAKOUT_TARGET_VISITS - visits, 1)
     return projected / gap
+
+
+def history_confidence(daily_visits):
+    """0..1 ramp: how much visible history backs this game's signals.
+
+    A game with HISTORY_CONFIDENCE_MIDPOINT or more nonzero days of
+    daily_visits gets full confidence (1.0); fewer days scale down
+    linearly, so a 1-2 day old launch's otherwise-maxed-out "youth" and
+    "fade" signals cannot by themselves outrank a game with a real,
+    multi-day track record.
+    """
+    nonzero_days = sum(1 for v in daily_visits if v > 0)
+    return min(1.0, nonzero_days / HISTORY_CONFIDENCE_MIDPOINT)
 
 
 def compute_signals(game):
@@ -209,15 +259,7 @@ def compute_signals(game):
     peak_day = max(daily_visits) if daily_visits else 0
     fade = last_day / (peak_day + 1.0)
 
-    compound_proj = math.log(compounding_projection_ratio(visits, daily_visits) + 0.01)
-
-    # A much simpler, purely linear anchor: "if the last day's pace held
-    # for 30 more days, how much of the gap to 100k would it cover?"
-    # Unlike `compound_proj` this takes no view on acceleration at all,
-    # so it adds a small amount of independent signal rather than
-    # doubling up on the same trend estimate.
-    gap = max(BREAKOUT_TARGET_VISITS - visits, 1)
-    runway_ratio = (last_day * FORECAST_WINDOW_DAYS) / gap
+    proj_log = math.log(compounding_projection_ratio(visits, daily_visits) + 0.01)
 
     return {
         "window_growth": window_growth,
@@ -228,8 +270,7 @@ def compute_signals(game):
         "youth": youth,
         "momentum": momentum,
         "fade": fade,
-        "compound_proj": compound_proj,
-        "runway_ratio": runway_ratio,
+        "proj_log": proj_log,
     }
 
 
@@ -298,14 +339,16 @@ def rank_eligible_games(snapshot):
         ranks = percentile_ranks(values)
         percentile_by_signal[signal_name] = dict(zip(eligible_ids, ranks))
 
+    confidence_by_id = {g["id"]: history_confidence(g["daily_visits"]) for g in eligible_games}
+
     weight_total = sum(SIGNAL_WEIGHTS.values()) or 1.0
     composite_scores = []
     for gid in eligible_ids:
-        score = sum(
+        raw_score = sum(
             SIGNAL_WEIGHTS[name] * percentile_by_signal[name][gid]
             for name in SIGNAL_WEIGHTS
         ) / weight_total
-        composite_scores.append((gid, score))
+        composite_scores.append((gid, raw_score * confidence_by_id[gid]))
 
     # Best score first; tie-break on id so the order is fully
     # deterministic no matter how dicts/sets happened to iterate.
