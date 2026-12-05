@@ -37,30 +37,31 @@ import sys
 # snapshot's eligible games*, so the composite score is always a weighted
 # average of values in [0, 1].
 FEATURE_WEIGHTS = {
-    "proj_log": 1.23,     # log of a 30-day exponential growth projection vs. the 100k gap
-    "fav_ratio": 0.60,    # favorites / visits: a stickiness / quality signal
-    "youth": 0.59,        # 1 / (days_since_release + 1): younger launches score higher
-    "session": 0.64,      # avg_session_min: longer sessions hint at staying power
-    "momentum": 0.79,     # last day's visits vs. the 14-day mean
-    "accel_log": 0.35,    # log ratio of the last 3 days vs. the previous 3 days
-    "growth_log": 0.74,   # log ratio of the second half vs. the first half of the window
-    "rel_slope": 0.55,    # linear trend slope over the window, relative to mean daily visits
+    "fade": 2.163,        # last day's visits vs. the window's peak day: still rising, not faded
+    "fav_ratio": 1.576,   # favorites / visits: a stickiness / quality signal
+    "proj_log": 0.661,    # log of a 30-day exponential growth projection vs. the 100k gap
+    "youth": 0.630,       # 1 / (days_since_release + 1): younger launches score higher
+    "session": 0.371,     # avg_session_min: longer sessions hint at staying power
+    "momentum": 0.213,    # last day's visits vs. the 14-day mean
+    "growth_log": 0.193,  # log ratio of the second half vs. the first half of the window
+    "accel_log": 0.108,   # log ratio of the last 3 days vs. the previous 3 days
+    "rel_slope": 0.057,   # linear trend slope over the window, relative to mean daily visits
 }
 
 # Whole-platform mood gate: the average daily visits across *every* game in
 # the snapshot (eligible or not), second half of the window vs. the first
 # half. Practice data shows "nothing broke out" weeks sit distinctly below
-# ~0.07-0.08 while every week that had breakouts sits above it.
-GATE_NOTHING = 0.077
+# ~0.08 while every week that had breakouts sits above it.
+GATE_NOTHING = 0.087
 # Softer breakpoints used only to size the shortlist (how many picks to
 # surface), not to decide whether to pick at all.
-GATE_QUIET = 0.112
-GATE_NORMAL = 0.285
+GATE_QUIET = 0.267
+GATE_NORMAL = 0.574
 
 # How many picks to output once the nothing-gate says "something is
 # happening", scaled by how strongly the platform is trending up.
-L_QUIET = 6
-L_NORMAL = 7
+L_QUIET = 5
+L_NORMAL = 8
 L_VIRAL = 10
 
 MAX_PICKS = 10
@@ -146,6 +147,8 @@ def raw_features(game):
     youth = 1.0 / (game["days_since_release"] + 1.0)
     momentum = (dv[-1] if dv else 0) / (_mean(dv) + 1.0)
     proj_log = math.log(_projected_ratio(visits, dv) + 0.01)
+    peak = max(dv) if dv else 0
+    fade = (dv[-1] if dv else 0) / (peak + 1.0)
 
     return {
         "growth_log": growth_log,
@@ -156,6 +159,7 @@ def raw_features(game):
         "youth": youth,
         "momentum": momentum,
         "proj_log": proj_log,
+        "fade": fade,
     }
 
 
